@@ -20,6 +20,7 @@ VIRTUALGL_URL = "https://github.com/VirtualGL/virtualgl/releases/download/3.1.3/
 DELAY = 2  # Slippi's default online input delay
 REPLAN = 2  # the timing HAL was trained and evaluated with
 DESIRED_RETURN = 120  # p99 of HAL's training returns: play to take stocks
+STALL_SECONDS = 15  # Slippi sends 60 frames a second, menus included
 DAY = 24 * 60 * 60
 
 image = (
@@ -51,12 +52,25 @@ with image.imports():
     from hal.inference.api import PreparedInferenceProfile, RuntimeConfig
     from hal.inference.client import InferenceUnavailable
     from hal.inference.engine import configure_inference_process, freeze_inference_runtime, start_inference_worker
-    from hal.sim.netplay import ConnectAbandoned, DirectMenuDriver, DirectSelection, NetplaySession, NetplaySetup
+    from hal.sim.netplay import ConnectAbandoned, DirectMenuDriver, FrameTimeout, DirectSelection, NetplaySession, NetplaySetup
 
     # HAL pins Slippi 3.6.4, but Slippi's servers now require 3.7.0
     hal.sim.netplay.tested_dolphin_version = lambda _: melee.console.DolphinVersion(
         mainline=False, version="3.7.0", build=melee.console.DolphinBuild.NETPLAY
     )
+
+    # HAL waits out a dead connection at menus and in the countdown for its whole connect timeout,
+    # so note when frames last arrived and give up sooner
+    step = melee.Console.step
+
+    def stamped_step(console, *args, **kwargs):
+        global last_frame
+        state = step(console, *args, **kwargs)
+        if state is not None:
+            last_frame = time.monotonic()
+        return state
+
+    melee.Console.step = stamped_step
 
 
 @app.cls(
@@ -142,6 +156,7 @@ class HAL:
             emit(None)
 
     def session(self, iso, code, abandoned, emit):
+        global last_frame
         driver = DirectMenuDriver(
             opponent_code=code,
             selection=lambda: DirectSelection(0, melee.Character.FOX, 0, melee.Stage.FINAL_DESTINATION, "IBDW#0"),
@@ -156,6 +171,13 @@ class HAL:
         def on_live():
             driver.connected = True
 
+        def abandoned_or_stalled():
+            if time.monotonic() - last_frame > STALL_SECONDS:
+                raise FrameTimeout(f"no frames for {STALL_SECONDS} s")
+            return abandoned()
+
+        last_frame = time.monotonic()
+
         replays = Path("/replays", time.strftime("%Y%m%d-%H%M%S"))  # HAL repairs this folder's replays at teardown
         replays.mkdir()
         try:
@@ -169,7 +191,7 @@ class HAL:
                 graphics_backend="OGL",
                 step_timeout_seconds=10,
                 connect_timeout_seconds=15 * 60,  # past the driver's own timeouts
-                connect_abandoned=abandoned,
+                connect_abandoned=abandoned_or_stalled,
                 menu_driver=driver,
             ) as session:
                 games = 0
