@@ -30,6 +30,8 @@ uvx modal secret create hal-slippi-account HAL_SLIPPI_USER_JSON="$(cat <user.jso
 uvx modal deploy app.py
 ```
 
+To redeploy, stop the live container with `uvx modal container stop <ID>` from `uvx modal container list`.
+
 4. Start HAL waiting for your connect code:
 
 ```bash

@@ -1,6 +1,8 @@
 # HAL + Slippi server
 
+import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -16,8 +18,9 @@ SLIPPI_URL = "https://github.com/project-slippi/Ishiiruka/releases/download/v3.7
 VIRTUALGL_URL = "https://github.com/VirtualGL/virtualgl/releases/download/3.1.3/virtualgl_3.1.3_amd64.deb"
 
 DELAY = 2  # Slippi's default online input delay
-REPLAN = 2  # replan every 2 frames, HAL's strongest setting
-STALL_SECONDS = 30  # Dolphin always emits frames, even at menus
+REPLAN = 2  # the timing HAL was trained and evaluated with
+DESIRED_RETURN = 120  # p99 of HAL's training returns: play to take stocks
+DAY = 24 * 60 * 60
 
 image = (
     modal.Image.from_registry("ubuntu:24.04", add_python="3.14")
@@ -48,7 +51,7 @@ with image.imports():
     from hal.inference.api import PreparedInferenceProfile, RuntimeConfig
     from hal.inference.client import InferenceUnavailable
     from hal.inference.engine import configure_inference_process, freeze_inference_runtime, start_inference_worker
-    from hal.sim.netplay import NetplaySession, NetplaySetup
+    from hal.sim.netplay import ConnectAbandoned, DirectMenuDriver, DirectSelection, NetplaySession, NetplaySetup
 
     # HAL pins Slippi 3.6.4, but Slippi's servers now require 3.7.0
     hal.sim.netplay.tested_dolphin_version = lambda _: melee.console.DolphinVersion(
@@ -57,14 +60,16 @@ with image.imports():
 
 
 @app.cls(
-    gpu=["H200", "RTX-PRO-6000", "B200", "H100", "A100-80GB", "L40S"],
+    gpu="H200",
     region="us-west",
-    timeout=24 * 60 * 60,
+    timeout=DAY,
+    startup_timeout=20 * 60,
     min_containers=1,
     max_containers=1,
     volumes={"/iso": modal.Volume.from_name("melee-iso"), "/replays": modal.Volume.from_name("hal-replays", create_if_missing=True)},
     secrets=[modal.Secret.from_name("hal-slippi-account")],
 )
+@modal.concurrent(max_inputs=2)  # a new kiosk call can take over from an old one
 class HAL:
     @modal.enter()
     def load(self):
@@ -72,6 +77,7 @@ class HAL:
         os.environ["DISPLAY"] = ":99"
         self.user_json = Path("/tmp/user.json")
         self.user_json.write_text(os.environ["HAL_SLIPPI_USER_JSON"])
+        self.hal_code = json.loads(self.user_json.read_text())["connectCode"]
 
         # same setup as `hal-play`
         configure_inference_process()
@@ -87,27 +93,8 @@ class HAL:
         self.stack = ExitStack()
         self.client = self.stack.enter_context(start_inference_worker(self.policy, profile, 0.0005))
         torch.compiler.set_stance("fail_on_recompile")
-
-        # if Dolphin stops producing frames, kill it so the session ends and HAL searches again
-        self.last_frame = None  # set only while a session is running
-        step = melee.Console.step
-
-        def timed_step(console, *args, **kwargs):
-            state = step(console, *args, **kwargs)
-            if state is not None and self.last_frame is not None:
-                self.last_frame = time.monotonic()
-            return state
-
-        melee.Console.step = timed_step
-        threading.Thread(target=self.watchdog, daemon=True).start()
-
-    def watchdog(self):
-        while True:
-            time.sleep(1)
-            if self.last_frame is not None and time.monotonic() - self.last_frame > STALL_SECONDS:
-                print("Dolphin stalled; restarting it", flush=True)
-                subprocess.run(["pkill", "-9", "dolphin-emu"])
-                self.last_frame = time.monotonic()
+        self.lock = threading.Lock()  # one Slippi account, so one session at a time
+        self.latest = 0  # the newest serve call; older ones stop at their next menu
 
     @modal.exit()
     def close(self):
@@ -115,56 +102,124 @@ class HAL:
 
     @modal.method()
     def serve(self, code: str):
-        """Play `code` over Slippi Direct connect, game after game, and yield a line per event."""
-        iso = next(Path("/iso").iterdir())
-        while True:
-            yield f"waiting for {code}"
-            self.last_frame = time.monotonic()
-            try:
-                with NetplaySession(
-                    iso,
-                    dolphin_path="/usr/local/bin/dolphin",
-                    user_json_path=self.user_json,
-                    online_delay=DELAY,
-                    replay_dir="/replays",
-                    realtime=True,
-                    graphics_backend="OGL",
-                    connect_timeout_seconds=24 * 60 * 60,  # wait at character select as long as it takes
-                ) as session:
-                    games = 0
-                    while True:
-                        result = run_netplay_match(
-                            session,
-                            NetplaySetup(character=melee.Character.FOX, opponent_code=code),
-                            self.client,
-                            self.runtime,
-                            self.timing,
-                            player_identity="IBDW#0",  # play like Cody
-                            policy_settings=lambda: (self.policy.return_p90, 1.0),
-                            rematch=games > 0,
-                        )
-                        games += 1
-                        yield (
-                            f"game {games}: {result.game_fps:.1f} fps, inference p95 {result.inference_p95_ms:.1f} ms, "
-                            f"{result.transport_correction_frames} corrected frames"
-                        )
-            except InferenceUnavailable:
-                modal.experimental.stop_fetching_inputs()  # the model is gone; let the kiosk get a fresh container
-                raise
-            except Exception as error:
-                yield f"session ended: {error!r}"
-            finally:
-                self.last_frame = None
+        self.latest += 1
+        call, stop, lines = self.latest, threading.Event(), queue.Queue()
+
+        def abandoned():
+            return stop.is_set() or self.latest != call
+
+        threading.Thread(target=self.play, args=(code, abandoned, lines.put), daemon=True).start()
+        try:
+            while True:
+                try:
+                    line = lines.get(timeout=60)
+                except queue.Empty:
+                    yield "."  # heartbeat
+                    continue
+                if line is None:
+                    return
+                if isinstance(line, InferenceUnavailable):
+                    modal.experimental.stop_fetching_inputs()  # the model is gone; get a fresh container
+                    raise line
+                yield line
+        finally:
+            stop.set()
+
+    def play(self, code, abandoned, emit):
+        with self.lock:
+            iso = next(Path("/iso").glob("*.*iso"))
+            while not abandoned():
+                emit(f"waiting for {code}")
+                try:
+                    self.session(iso, code, abandoned, emit)
+                except InferenceUnavailable as error:
+                    return emit(error)
+                except ConnectAbandoned:
+                    pass
+                except Exception as error:
+                    emit(f"session ended: {error!r}")
+            emit("replaced by a newer kiosk")
+            emit(None)
+
+    def session(self, iso, code, abandoned, emit):
+        driver = DirectMenuDriver(
+            opponent_code=code,
+            selection=lambda: DirectSelection(0, melee.Character.FOX, 0, melee.Stage.FINAL_DESTINATION, "IBDW#0"),
+            lock_requests=lambda: 0,
+            connect_timeout_seconds=10 * 60,
+            idle_timeout_seconds=5 * 60,
+            hold_seconds=5,
+            hold_cap_seconds=30,
+            probe_interval_seconds=2,
+        )
+
+        def on_live():
+            driver.connected = True
+
+        replays = Path("/replays", time.strftime("%Y%m%d-%H%M%S"))  # HAL repairs this folder's replays at teardown
+        replays.mkdir()
+        try:
+            with NetplaySession(
+                iso,
+                dolphin_path="/usr/local/bin/dolphin",
+                user_json_path=self.user_json,
+                online_delay=DELAY,
+                replay_dir=replays,
+                realtime=True,
+                graphics_backend="OGL",
+                step_timeout_seconds=10,
+                connect_timeout_seconds=15 * 60,  # past the driver's own timeouts
+                connect_abandoned=abandoned,
+                menu_driver=driver,
+            ) as session:
+                games = 0
+                while True:
+                    driver.begin_game()
+                    result = run_netplay_match(
+                        session,
+                        NetplaySetup(melee.Character.FOX, code, local_code=self.hal_code),
+                        self.client,
+                        self.runtime,
+                        self.timing,
+                        player_identity="IBDW#0",  # play like Cody
+                        policy_settings=lambda: (DESIRED_RETURN, 1.0),
+                        max_frames=54_000,  # longer than an 8-minute game
+                        rematch=games > 0,
+                        on_live=on_live,
+                        pause_seconds=60,
+                    )
+                    games += 1
+                    emit(
+                        f"game {games}: {result.game_fps:.1f} fps, inference p95 {result.inference_p95_ms:.1f} ms, "
+                        f"{result.transport_correction_frames} corrected frames"
+                    )
+        finally:
+            self.client.close_match()
+
+
+def stream(code, lines):
+    try:
+        for line in modal.Cls.from_name("ssbm-hal", "HAL")().serve.remote_gen(code):
+            lines.put(line)
+    except Exception as error:
+        lines.put(f"HAL stopped: {error!r}")
+    lines.put(None)
 
 
 if __name__ == "__main__":
-    # keep HAL waiting for this Slippi code, restarting it if it ever stops
+    # keep HAL waiting for this Slippi code, calling it again if it stops or goes quiet
     code = sys.argv[1].upper()
-    serve = modal.Cls.from_name("ssbm-hal", "HAL")().serve
     while True:
-        try:
-            for line in serve.remote_gen(code):
+        lines = queue.Queue()
+        threading.Thread(target=stream, args=(code, lines), daemon=True).start()
+        while True:
+            try:
+                line = lines.get(timeout=3 * 60)  # HAL sends a heartbeat every minute
+            except queue.Empty:
+                print("no word from HAL in 3 minutes; calling it again", flush=True)
+                break
+            if line is None:
+                break
+            if line != ".":
                 print(line, flush=True)
-        except Exception as error:
-            print(f"HAL stopped: {error!r}", flush=True)
         time.sleep(5)
