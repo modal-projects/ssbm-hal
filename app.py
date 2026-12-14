@@ -21,7 +21,8 @@ DELAY = 2  # Slippi's default online input delay
 REPLAN = 2  # the timing HAL was trained and evaluated with
 DESIRED_RETURN = 120  # p99 of HAL's training returns: play to take stocks
 STALL_SECONDS = 15  # Slippi sends 60 frames a second, menus included
-DAY = 24 * 60 * 60
+DAY = 24 * 60 * 60  # Modal's longest call
+FRESH_CALL_SECONDS = 12 * 60 * 60  # end each call between players long before DAY, so the limit never cuts a game
 
 image = (
     modal.Image.from_registry("ubuntu:24.04", add_python="3.14")
@@ -140,22 +141,23 @@ class HAL:
             stop.set()
 
     def play(self, code, abandoned, emit):
+        deadline = time.monotonic() + FRESH_CALL_SECONDS
         with self.lock:
             iso = next(Path("/iso").glob("*.*iso"))
-            while not abandoned():
+            while not abandoned() and time.monotonic() < deadline:
                 emit(f"waiting for {code}")
                 try:
-                    self.session(iso, code, abandoned, emit)
+                    self.session(iso, code, abandoned, deadline, emit)
                 except InferenceUnavailable as error:
                     return emit(error)
                 except ConnectAbandoned:
                     pass
                 except Exception as error:
                     emit(f"session ended: {error!r}")
-            emit("replaced by a newer kiosk")
+            emit("ending this call")
             emit(None)
 
-    def session(self, iso, code, abandoned, emit):
+    def session(self, iso, code, abandoned, deadline, emit):
         global last_frame
         driver = DirectMenuDriver(
             opponent_code=code,
@@ -174,9 +176,9 @@ class HAL:
         def abandoned_or_stalled():
             if time.monotonic() - last_frame > STALL_SECONDS:
                 raise FrameTimeout(f"no frames for {STALL_SECONDS} s")
-            return abandoned()
+            return abandoned() or (not driver.connected and time.monotonic() > deadline)
 
-        last_frame = time.monotonic()
+        last_frame = float("inf")  # Dolphin can take a while to boot; time stalls from its first frame
 
         replays = Path("/replays", time.strftime("%Y%m%d-%H%M%S"))  # HAL repairs this folder's replays at teardown
         replays.mkdir()
